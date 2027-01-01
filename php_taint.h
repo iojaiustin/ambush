@@ -106,6 +106,8 @@ PHP_FUNCTION(taint_escapeshellcmd);
 PHP_FUNCTION(taint_ldap_escape);
 PHP_FUNCTION(taint_htmlspecialchars);
 PHP_FUNCTION(taint_htmlentities);
+PHP_FUNCTION(taint_urlencode);
+PHP_FUNCTION(taint_rawurlencode);
 
 typedef zif_handler php_func;
 
@@ -113,6 +115,10 @@ ZEND_BEGIN_MODULE_GLOBALS(taint)
 	bool enable;
 	int  error_level;
 	char *log_file;       /* taint.log_file: path for the JSONL findings log ("" = off) */
+	zend_bool notify;     /* taint.notify: desktop notification via notify-send (0 off, 1 on) */
+	zend_long verbose;    /* taint.verbose: 1 = each finding logged/notified once (dedup), 2 = every occurrence */
+	char *scope;          /* taint.scope: allowlist of source-path fragments (":"-separated; "" = all) */
+	char *exclude;        /* taint.exclude: denylist of source-path fragments (":"-separated; exclude wins) */
 	HashTable *escaped;   /* per-request set of escaper-output byte-strings (adequacy span recovery) */
 ZEND_END_MODULE_GLOBALS(taint)
 

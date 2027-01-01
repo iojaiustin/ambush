@@ -32,6 +32,8 @@
 #include "php_ini.h"
 #include "ext/standard/info.h"
 #include <time.h>
+#include <unistd.h>
+#include <sys/wait.h>
 #include "php_taint.h"
 
 /* Indexed by opcode (NOT by registration order). */
@@ -121,6 +123,8 @@ static struct taint_overridden_fucs /* {{{ */ {
 	php_func ldap_escape;
 	php_func htmlspecialchars;
 	php_func htmlentities;
+	php_func urlencode;
+	php_func rawurlencode;
 } taint_origin_funcs;
 
 #define TAINT_O_FUNC(m) (taint_origin_funcs.m)
@@ -297,12 +301,15 @@ static void taint_log(const char *sink, const char *msg) {
 	uripath[ulen] = '\0';
 	snprintf(key, sizeof(key), "%s|%s|%d|%s", sink ? sink : "", file ? file : "", line, uripath);
 
-	if (!taint_seen) {
-		taint_seen = (HashTable *) pemalloc(sizeof(HashTable), 1);
-		zend_hash_init(taint_seen, 64, NULL, NULL, 1);
-	}
-	if (!zend_hash_str_add_empty_element(taint_seen, key, strlen(key))) {
-		return;   /* already logged this finding */
+	/* verbose 1 (default): dedup, each finding logged once. verbose >= 2: every occurrence. */
+	if (TAINT_G(verbose) <= 1) {
+		if (!taint_seen) {
+			taint_seen = (HashTable *) pemalloc(sizeof(HashTable), 1);
+			zend_hash_init(taint_seen, 64, NULL, NULL, 1);
+		}
+		if (!zend_hash_str_add_empty_element(taint_seen, key, strlen(key))) {
+			return;   /* already logged this finding */
+		}
 	}
 
 	fp = fopen(path, "a");
@@ -320,9 +327,112 @@ static void taint_log(const char *sink, const char *msg) {
 	fclose(fp);
 }
 
+/* process-lifetime set of sink families already notified, so each family pops once
+ * per server run (a popup is an attention ping; the JSONL log is the record) */
+static HashTable *taint_notified = NULL;
+
+/* map a sink/function name to its vulnerability family for the popup label */
+static const char *taint_family(const char *fname) {
+	if (!fname) return "Taint";
+	if (strcmp(fname, "echo") == 0 || strcmp(fname, "print") == 0) return "XSS";
+	if (strncmp(fname, "ldap", 4) == 0) return "LDAP";
+	if (strstr(fname, "mysqli") || strstr(fname, "pdo") || strstr(fname, "PDO") ||
+	    strstr(fname, "sqlite") || strstr(fname, "SQLite") ||
+	    strstr(fname, "oci") || strstr(fname, "pg_")) return "SQL";
+	if (strstr(fname, "exec") || strstr(fname, "system") || strstr(fname, "shell") ||
+	    strstr(fname, "passthru") || strstr(fname, "popen") || strstr(fname, "proc_open")) return "Shell";
+	return fname;
+}
+
+/* opt-in desktop notification via taint.notify. Fires notify-send once per sink
+ * family per run. fork+exec (no shell -> no injection; label is fixed, never the
+ * tainted value); double-fork so init reaps the child and php never blocks. */
+static void taint_notify(const char *fname) {
+	const char *fam;
+	const char *file = zend_get_executed_filename();
+	int line = (int)zend_get_executed_lineno();
+	const char *uri = SG(request_info).request_uri ? SG(request_info).request_uri : "";
+	const char *q;
+	char uripath[1024], key[2048], summary[64], body[1152];
+	size_t ulen;
+	pid_t pid;
+
+	if (!TAINT_G(notify)) return;   /* 0 = off, 1 = on */
+
+	fam = taint_family(fname);
+
+	/* verbose 1 (default): dedup on the finding key (family, file:line, endpoint) so each
+	 * distinct finding pops once. verbose >= 2: no dedup, pop on every trigger. */
+	if (TAINT_G(verbose) <= 1) {
+		q = strchr(uri, '?');
+		ulen = q ? (size_t)(q - uri) : strlen(uri);
+		if (ulen >= sizeof(uripath)) ulen = sizeof(uripath) - 1;
+		memcpy(uripath, uri, ulen);
+		uripath[ulen] = '\0';
+		snprintf(key, sizeof(key), "%s|%s|%d|%s", fam, file ? file : "", line, uripath);
+
+		if (!taint_notified) {
+			taint_notified = (HashTable *) pemalloc(sizeof(HashTable), 1);
+			zend_hash_init(taint_notified, 64, NULL, NULL, 1);
+		}
+		if (!zend_hash_str_add_empty_element(taint_notified, key, strlen(key))) {
+			return;   /* already notified for this finding */
+		}
+	}
+
+	snprintf(summary, sizeof(summary), "%s triggered", fam);
+	snprintf(body, sizeof(body), "%s:%d", file ? file : "", line);
+
+	pid = fork();
+	if (pid == 0) {
+		if (fork() == 0) {
+			execlp("notify-send", "notify-send", "-u", "critical", summary, body, (char *)NULL);
+			_exit(127);   /* notify-send not found / no session bus */
+		}
+		_exit(0);
+	} else if (pid > 0) {
+		int st;
+		waitpid(pid, &st, 0);   /* reap first child immediately; grandchild is re-parented to init */
+	}
+}
+
+/* does `hay` contain any ':'-separated fragment of `list`? empty/NULL list -> 0 */
+static int taint_list_match(const char *list, const char *hay) {
+	const char *p = list, *sep;
+	char frag[512];
+	size_t n;
+	if (!list || !list[0] || !hay) return 0;
+	while (*p) {
+		sep = strchr(p, ':');
+		n = sep ? (size_t)(sep - p) : strlen(p);
+		if (n > 0 && n < sizeof(frag)) {
+			memcpy(frag, p, n);
+			frag[n] = '\0';
+			if (strstr(hay, frag)) return 1;
+		}
+		if (!sep) break;
+		p = sep + 1;
+	}
+	return 0;
+}
+
+/* scope filter over the source file: taint.scope is an allowlist (if set, the file
+ * must match), taint.exclude is a denylist (exclude wins). returns 1 if this finding
+ * should be suppressed entirely (warning, log, and notification). */
+static int taint_out_of_scope(const char *file) {
+	const char *scope = TAINT_G(scope);
+	const char *excl  = TAINT_G(exclude);
+	if (!file) file = "";
+	if (scope && scope[0] && !taint_list_match(scope, file)) return 1;  /* allowlist set, no hit */
+	if (taint_list_match(excl, file)) return 1;                         /* denylist hit */
+	return 0;
+}
+
 static void php_taint_error(const char *fname, const char *format, ...) /* {{{ */ {
 	char *buffer, *msg;
 	va_list args;
+
+	if (taint_out_of_scope(zend_get_executed_filename())) return;
 
 	va_start(args, format);
 	vspprintf(&buffer, 0, format, args);
@@ -330,6 +440,7 @@ static void php_taint_error(const char *fname, const char *format, ...) /* {{{ *
 	efree(buffer);
 	zend_error(TAINT_G(error_level), "%s", msg);
 	taint_log(fname, msg);
+	taint_notify(fname);
 	efree(msg);
 	va_end(args);
 } /* }}} */
@@ -344,12 +455,16 @@ static void php_taint_error(const char *fname, const char *format, ...) /* {{{ *
 #define TAINT_EFF_HTML_FULL    7   /* htmlspecialchars ENT_QUOTES : escapes " and ' -> safe in any attr + body */
 #define TAINT_EFF_HTML_DQ      8   /* ENT_COMPAT : escapes " only -> safe in "..." attr + body, NOT '...'      */
 #define TAINT_EFF_HTML_NONE    9   /* ENT_NOQUOTES : escapes neither quote -> safe only in element body        */
+#define TAINT_EFF_PATH_BASE   10   /* basename : strips directory components -> cannot traverse out of a dir    */
+#define TAINT_EFF_URLENCODE   11   /* urlencode / rawurlencode : percent-encodes CR, LF and metacharacters      */
 
 #define TAINT_SINK_SQL          1
 #define TAINT_SINK_SHELL        2
 #define TAINT_SINK_LDAP_FILTER  3
 #define TAINT_SINK_LDAP_DN      4
 #define TAINT_SINK_HTML         5
+#define TAINT_SINK_PATH         6
+#define TAINT_SINK_HEADER       7
 
 /* HTML context of a span (returned by taint_html_ctx) */
 #define TAINT_HTML_BODY     0
@@ -395,7 +510,16 @@ static int taint_fits(zend_long eff, int ctx, int sink) {
 			return (ctx == TAINT_HTML_BODY || ctx == TAINT_HTML_ATTR_DQ);   /* '...' attr is the money cell */
 		if (eff == TAINT_EFF_HTML_NONE)
 			return (ctx == TAINT_HTML_BODY);
+		if (eff == TAINT_EFF_URLENCODE)
+			return 1;                                                      /* percent-encoding neutralises <>"' in every HTML context */
 		return 0;                                                          /* unquoted attr / <script> never safe */
+	}
+	/* PATH / HEADER: no string context, the effect alone decides. */
+	if (sink == TAINT_SINK_PATH) {
+		return (eff == TAINT_EFF_PATH_BASE);        /* only basename confines the path */
+	}
+	if (sink == TAINT_SINK_HEADER) {
+		return (eff == TAINT_EFF_URLENCODE);        /* only url-encoding neutralises CR/LF */
 	}
 	return 0;
 }
@@ -450,6 +574,25 @@ static int taint_html_ctx(const char *beg, const char *pos) {
 	return TAINT_HTML_BODY;
 }
 
+/* does the path contain a ".." traversal segment? A segment is ".." bounded by a
+ * slash (or a string end) on each side, so real filenames like "foo..bar" don't match.
+ * basename strips such segments, so their presence means the path was not confined. */
+static int taint_has_traversal(const char *p, size_t len) {
+	size_t i;
+	for (i = 0; i + 1 < len; i++) {
+		if (p[i] == '.' && p[i + 1] == '.') {
+			char before = (i == 0) ? '/' : p[i - 1];
+			int at_end = (i + 2 == len);
+			char after = at_end ? '/' : p[i + 2];
+			if ((before == '/' || before == '\\') &&
+			    (after == '/' || after == '\\')) {
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
 /* Adequacy gate (fork: context-aware verdict, not just "tainted?"). Span recovery
  * (option B): TAINT_G(escaped) maps each escaper output this request to its effect.
  * Locate each inside the subject, read the byte before it, and apply taint_fits.
@@ -461,6 +604,13 @@ static int taint_adequate(zend_string *subject, int sink) /* {{{ */ {
 	const char *beg = ZSTR_VAL(subject);
 	const char *end = beg + ZSTR_LEN(subject);
 	int found = 0;
+
+	/* a confined (basename'd) path has no ".." segment; if the subject has one, the
+	 * traversal is outside any recorded span, so never adequate even if a basename
+	 * leaf matches as a substring (avoids the raw-path / basename content collision) */
+	if (sink == TAINT_SINK_PATH && taint_has_traversal(beg, ZSTR_LEN(subject))) {
+		return 0;
+	}
 
 	if (!TAINT_G(escaped) || zend_hash_num_elements(TAINT_G(escaped)) == 0) {
 		return 0;
@@ -493,6 +643,64 @@ static int taint_adequate(zend_string *subject, int sink) /* {{{ */ {
 
 	return found ? 1 : 0;
 } /* }}} */
+
+/* XSS adequacy for printf-family output sinks. The format string is the HTML template
+ * and each %s splices a value into it, so for every string conversion we compute the
+ * HTML context at the specifier's position in the format and check that value's escaper
+ * effect there (same model echo uses). `values[0..nvals-1]` are the arguments after the
+ * format, in order. Returns 0 if any tainted %s value is inadequate or raw for its
+ * context (warn), else 1 (silent). v1 limits: delimiters must live in the format, not be
+ * split across values; only %s can carry markup; %% and numeric conversions are skipped
+ * but still advance the positional counter. */
+static int taint_printf_vec(const char *f, size_t flen, zval **values, int nvals) {
+	size_t i = 0;
+	int valno = 0;            /* sequential value number (1-based) for non-positional specs */
+
+	while (i < flen) {
+		size_t spec, j, k;
+		int pos = 0, num = 0, any = 0, v;
+		char conv;
+
+		if (f[i] != '%') { i++; continue; }
+		if (i + 1 < flen && f[i + 1] == '%') { i += 2; continue; }   /* %% literal */
+		spec = i;
+		j = i + 1;
+
+		/* optional positional argument: digits followed by '$' */
+		k = j;
+		while (k < flen && f[k] >= '0' && f[k] <= '9') { num = num * 10 + (f[k] - '0'); any = 1; k++; }
+		if (any && k < flen && f[k] == '$') { pos = num; j = k + 1; }
+
+		/* flags (PHP: - + space 0 # and ' followed by a pad char) */
+		while (j < flen && (f[j] == '-' || f[j] == '+' || f[j] == ' ' ||
+		                    f[j] == '0' || f[j] == '#' || f[j] == '\'')) {
+			if (f[j] == '\'' && j + 1 < flen) j++;   /* the char after ' is the pad char */
+			j++;
+		}
+		/* width, then optional .precision */
+		while (j < flen && f[j] >= '0' && f[j] <= '9') j++;
+		if (j < flen && f[j] == '.') { j++; while (j < flen && f[j] >= '0' && f[j] <= '9') j++; }
+		if (j >= flen) break;
+		conv = f[j];
+
+		v = pos > 0 ? pos : ++valno;
+
+		if (conv == 's' && v >= 1 && v <= nvals) {
+			zval *a = values[v - 1];
+			if (a && Z_TYPE_P(a) == IS_STRING && TAINT_POSSIBLE(Z_STR_P(a))) {
+				int ctx = taint_html_ctx(f, f + spec);
+				zval *effz = TAINT_G(escaped) ? zend_hash_find(TAINT_G(escaped), Z_STR_P(a)) : NULL;
+				if (effz) {
+					if (!taint_fits(Z_LVAL_P(effz), ctx, TAINT_SINK_HTML)) return 0;
+				} else {
+					return 0;   /* tainted but not a known escaper output -> treat as raw */
+				}
+			}
+		}
+		i = j + 1;
+	}
+	return 1;
+}
 
 /* Call a previously installed user opcode handler (another extension that
  * registered before taint), used by inspection-style handlers which defer
@@ -616,16 +824,20 @@ static int php_taint_include_or_eval_handler(zend_execute_data *execute_data) /*
 	if (TAINT_STR_TAINTED(op1)) {
 		switch (opline->extended_value) {
 			case ZEND_INCLUDE_ONCE:
-				php_taint_error("include_once", "File path contains data that might be tainted");
+				if (!taint_adequate(Z_STR_P(op1), TAINT_SINK_PATH))
+					php_taint_error("include_once", "File path contains data that might be tainted");
 				break;
 			case ZEND_REQUIRE_ONCE:
-				php_taint_error("require_once", "File path contains data that might be tainted");
+				if (!taint_adequate(Z_STR_P(op1), TAINT_SINK_PATH))
+					php_taint_error("require_once", "File path contains data that might be tainted");
 				break;
 			case ZEND_INCLUDE:
-				php_taint_error("include", "File path contains data that might be tainted");
+				if (!taint_adequate(Z_STR_P(op1), TAINT_SINK_PATH))
+					php_taint_error("include", "File path contains data that might be tainted");
 				break;
 			case ZEND_REQUIRE:
-				php_taint_error("require", "File path contains data that might be tainted");
+				if (!taint_adequate(Z_STR_P(op1), TAINT_SINK_PATH))
+					php_taint_error("require", "File path contains data that might be tainted");
 				break;
 			case ZEND_EVAL:
 				php_taint_error("eval", "Code contains data that might be tainted");
@@ -1316,12 +1528,14 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 			}
 		} else if (zend_string_equals_literal(fname, "fopen")) {
 			zval *p = ZEND_CALL_ARG(ex, 1);
-			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))) {
+			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))
+					&& !taint_adequate(Z_STR_P(p), TAINT_SINK_PATH)) {
 				php_taint_error(ZSTR_VAL(fname), "Attempt to open a file which path might be tainted");
 			}
 		} else if (zend_string_equals_literal(fname, "unlink")) {
 			zval *p = ZEND_CALL_ARG(ex, 1);
-			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))) {
+			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))
+					&& !taint_adequate(Z_STR_P(p), TAINT_SINK_PATH)) {
 				php_taint_error(ZSTR_VAL(fname), "Attempt to unlink a file which path might be tainted");
 			}
 		} else if (zend_string_equals_literal(fname, "file") ||
@@ -1330,45 +1544,54 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 				zend_string_equals_literal(fname, "highlight_file") ||
 				zend_string_equals_literal(fname, "show_source")) {
 			zval *p = ZEND_CALL_ARG(ex, 1);
-			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))) {
+			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))
+					&& !taint_adequate(Z_STR_P(p), TAINT_SINK_PATH)) {
 				php_taint_error(ZSTR_VAL(fname), "Attempt to read a file which path might be tainted");
 			}
 		} else if (zend_string_equals_literal(fname, "opendir")) {
 			zval *p = ZEND_CALL_ARG(ex, 1);
-			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))) {
+			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))
+					&& !taint_adequate(Z_STR_P(p), TAINT_SINK_PATH)) {
 				php_taint_error(ZSTR_VAL(fname), "Attempt to open a directory which path might be tainted");
 			}
 		} else if (zend_string_equals_literal(fname, "printf")) {
-			/* the format string is argument 1 and is emitted as-is when no
-			 * values are given, so it is checked like any other argument */
-			uint32_t i;
-			for (i = 0; i < arg_count; i++) {
-				zval *p = ZEND_CALL_ARG(ex, i + 1);
-				if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))) {
-					php_taint_error(ZSTR_VAL(fname), "%dth argument contains data that might be tainted", i + 1);
-					break;
+			/* printf outputs, so it is an XSS sink. The format (arg 1) is the HTML
+			 * template; a tainted format is attacker-controlled markup -> always warn.
+			 * Otherwise judge each %s value by the HTML context of its specifier. */
+			zval *fmt = ZEND_CALL_ARG(ex, 1);
+			if (fmt && IS_STRING == Z_TYPE_P(fmt)) {
+				if (TAINT_POSSIBLE(Z_STR_P(fmt))) {
+					php_taint_error(ZSTR_VAL(fname), "Format string contains data that might be tainted");
+				} else {
+					zval *vals[128];
+					int nv = 0;
+					uint32_t k;
+					for (k = 2; k <= (uint32_t)arg_count && nv < 128; k++) {
+						vals[nv++] = ZEND_CALL_ARG(ex, k);
+					}
+					if (!taint_printf_vec(ZSTR_VAL(Z_STR_P(fmt)), ZSTR_LEN(Z_STR_P(fmt)), vals, nv)) {
+						php_taint_error(ZSTR_VAL(fname), "Output contains data inadequately escaped for its HTML context");
+					}
 				}
 			}
 		} else if (zend_string_equals_literal(fname, "vprintf")) {
+			/* vprintf(format, values_array): same XSS model, values come from the array */
 			zval *fmt = ZEND_CALL_ARG(ex, 1);
 			if (fmt && IS_STRING == Z_TYPE_P(fmt) && TAINT_POSSIBLE(Z_STR_P(fmt))) {
-				php_taint_error(ZSTR_VAL(fname), "1th argument contains data that might be tainted");
-			} else if (arg_count > 1) {
-				zend_string *key;
-				zend_long idx;
-				zval *val, *p = ZEND_CALL_ARG(ex, 2);
-				if (IS_ARRAY == Z_TYPE_P(p)) {
-					ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(p), idx, key, val) {
+				php_taint_error(ZSTR_VAL(fname), "Format string contains data that might be tainted");
+			} else if (fmt && IS_STRING == Z_TYPE_P(fmt) && arg_count > 1) {
+				zval *arr = ZEND_CALL_ARG(ex, 2);
+				if (arr && IS_ARRAY == Z_TYPE_P(arr)) {
+					zval *vals[128], *val;
+					int nv = 0;
+					ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(arr), val) {
+						if (nv >= 128) break;
 						ZVAL_DEREF(val);
-						if (IS_STRING == Z_TYPE_P(val) && TAINT_POSSIBLE(Z_STR_P(val))) {
-							if (key) {
-								php_taint_error(ZSTR_VAL(fname), "Second argument contains data(index:%s) that might be tainted", ZSTR_VAL(key));
-							} else {
-								php_taint_error(ZSTR_VAL(fname), "Second argument contains data(index:%ld) that might be tainted", idx);
-							}
-							break;
-						}
+						vals[nv++] = val;
 					} ZEND_HASH_FOREACH_END();
+					if (!taint_printf_vec(ZSTR_VAL(Z_STR_P(fmt)), ZSTR_LEN(Z_STR_P(fmt)), vals, nv)) {
+						php_taint_error(ZSTR_VAL(fname), "Output contains data inadequately escaped for its HTML context");
+					}
 				}
 			}
 		} else if (zend_string_equals_literal(fname, "file_put_contents") ||
@@ -1388,7 +1611,8 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 			}
 		} else if (zend_string_equals_literal(fname, "header")) {
 			zval *header = ZEND_CALL_ARG(ex, 1);
-			if (header && IS_STRING == Z_TYPE_P(header) && TAINT_POSSIBLE(Z_STR_P(header))) {
+			if (header && IS_STRING == Z_TYPE_P(header) && TAINT_POSSIBLE(Z_STR_P(header))
+					&& !taint_adequate(Z_STR_P(header), TAINT_SINK_HEADER)) {
 				php_taint_error(ZSTR_VAL(fname), "Attempt to send a header that might be tainted");
 			}
 		} else if (zend_string_equals_literal(fname, "unserialize")) {
@@ -1471,7 +1695,8 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 			uint32_t i;
 			for (i = 1; i <= 2 && i <= arg_count; i++) {
 				zval *p = ZEND_CALL_ARG(ex, i);
-				if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))) {
+				if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))
+						&& !taint_adequate(Z_STR_P(p), TAINT_SINK_HEADER)) {
 					php_taint_error(ZSTR_VAL(fname), "%dth argument contains data that might be tainted", i);
 					break;
 				}
@@ -1522,10 +1747,12 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 		} else if (zend_string_equals_literal(fname, "ldap_add") ||
 				zend_string_equals_literal(fname, "ldap_delete") ||
 				zend_string_equals_literal(fname, "ldap_modify") ||
+				zend_string_equals_literal(fname, "ldap_mod_add") ||
+				zend_string_equals_literal(fname, "ldap_mod_del") ||
 				zend_string_equals_literal(fname, "ldap_mod_replace") ||
 				zend_string_equals_literal(fname, "ldap_rename") ||
 				zend_string_equals_literal(fname, "ldap_bind")) {
-			/* LDAP add/delete/modify/rename/bind: the DN is argument 2 */
+			/* LDAP add/delete/modify/mod_add/mod_del/rename/bind: the DN is argument 2 */
 			if (arg_count >= 2) {
 				zval *dn = ZEND_CALL_ARG(ex, 2);
 				if (dn && IS_STRING == Z_TYPE_P(dn) && TAINT_POSSIBLE(Z_STR_P(dn))
@@ -1543,7 +1770,8 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 			if (zend_string_equals_literal(fname, "query") ||
 				zend_string_equals_literal(fname, "prepare") ||
 				zend_string_equals_literal(fname, "real_query") ||
-				zend_string_equals_literal(fname, "multi_query")) {
+				zend_string_equals_literal(fname, "multi_query") ||
+				zend_string_equals_literal(fname, "execute_query")) {
 				zval *sql = ZEND_CALL_ARG(ex, 1);
 				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))
 						&& !taint_adequate(Z_STR_P(sql), TAINT_SINK_SQL)) {
@@ -1581,6 +1809,24 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 						&& !taint_adequate(Z_STR_P(sql), TAINT_SINK_SQL)) {
 					snprintf(mname, sizeof(mname), "%s::%s", "sqlitedatabase", ZSTR_VAL(fname));
 					php_taint_error(mname, "SQL statement contains data that might be tainted");
+				}
+			}
+		} else if (zend_string_equals_literal(class_name, "SimpleXMLElement")) {
+			/* XPath injection: no standard PHP escaper exists, so this is binary taint */
+			if (zend_string_equals_literal(fname, "xpath")) {
+				zval *expr = ZEND_CALL_ARG(ex, 1);
+				if (expr && IS_STRING == Z_TYPE_P(expr) && TAINT_POSSIBLE(Z_STR_P(expr))) {
+					snprintf(mname, sizeof(mname), "%s::%s", "SimpleXMLElement", ZSTR_VAL(fname));
+					php_taint_error(mname, "XPath expression contains data that might be tainted");
+				}
+			}
+		} else if (zend_string_equals_literal(class_name, "DOMXPath")) {
+			if (zend_string_equals_literal(fname, "query") ||
+				zend_string_equals_literal(fname, "evaluate")) {
+				zval *expr = ZEND_CALL_ARG(ex, 1);
+				if (expr && IS_STRING == Z_TYPE_P(expr) && TAINT_POSSIBLE(Z_STR_P(expr))) {
+					snprintf(mname, sizeof(mname), "%s::%s", "DOMXPath", ZSTR_VAL(fname));
+					php_taint_error(mname, "XPath expression contains data that might be tainted");
 				}
 			}
 		}
@@ -1686,6 +1932,8 @@ static void php_taint_override_functions(void) /* {{{ */ {
 	const char *f_ldap_escape    = "ldap_escape";
 	const char *f_htmlspecialchars = "htmlspecialchars";
 	const char *f_htmlentities   = "htmlentities";
+	const char *f_urlencode      = "urlencode";
+	const char *f_rawurlencode   = "rawurlencode";
 
 	php_taint_override_func(f_strval, PHP_FN(taint_strval), &TAINT_O_FUNC(strval));
 	php_taint_override_func(f_sprintf, PHP_FN(taint_sprintf), &TAINT_O_FUNC(sprintf));
@@ -1713,6 +1961,8 @@ static void php_taint_override_functions(void) /* {{{ */ {
 	php_taint_override_func(f_ldap_escape, PHP_FN(taint_ldap_escape), &TAINT_O_FUNC(ldap_escape));
 	php_taint_override_func(f_htmlspecialchars, PHP_FN(taint_htmlspecialchars), &TAINT_O_FUNC(htmlspecialchars));
 	php_taint_override_func(f_htmlentities, PHP_FN(taint_htmlentities), &TAINT_O_FUNC(htmlentities));
+	php_taint_override_func(f_urlencode, PHP_FN(taint_urlencode), &TAINT_O_FUNC(urlencode));
+	php_taint_override_func(f_rawurlencode, PHP_FN(taint_rawurlencode), &TAINT_O_FUNC(rawurlencode));
 } /* }}} */
 
 /* Frameless function interception (PHP 8.4+)
@@ -2341,6 +2591,54 @@ PHP_FUNCTION(taint_htmlentities)
 }
 /* }}} */
 
+/* {{{ proto string urlencode(string $str) */
+PHP_FUNCTION(taint_urlencode)
+{
+	zend_string *str;
+	int tainted = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(str)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (TAINT_POSSIBLE(str)) {
+		tainted = 1;
+	}
+
+	TAINT_O_FUNC(urlencode)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+	if (tainted && IS_STRING == Z_TYPE_P(return_value) &&
+			Z_STR_P(return_value) != str && Z_STRLEN_P(return_value)) {
+		TAINT_MARK(Z_STR_P(return_value));
+		taint_record(Z_STR_P(return_value), TAINT_EFF_URLENCODE);
+	}
+}
+/* }}} */
+
+/* {{{ proto string rawurlencode(string $str) */
+PHP_FUNCTION(taint_rawurlencode)
+{
+	zend_string *str;
+	int tainted = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(str)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (TAINT_POSSIBLE(str)) {
+		tainted = 1;
+	}
+
+	TAINT_O_FUNC(rawurlencode)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+	if (tainted && IS_STRING == Z_TYPE_P(return_value) &&
+			Z_STR_P(return_value) != str && Z_STRLEN_P(return_value)) {
+		TAINT_MARK(Z_STR_P(return_value));
+		taint_record(Z_STR_P(return_value), TAINT_EFF_URLENCODE);
+	}
+}
+/* }}} */
+
 /* {{{ proto string rtrim(string $str)
 */
 PHP_FUNCTION(taint_rtrim)
@@ -2616,6 +2914,7 @@ PHP_FUNCTION(taint_basename) {
 	if (tainted && IS_STRING == Z_TYPE_P(return_value)
 			&& Z_STR_P(return_value) != string && Z_STRLEN_P(return_value)) {
 		TAINT_MARK(Z_STR_P(return_value));
+		taint_record(Z_STR_P(return_value), TAINT_EFF_PATH_BASE);
 	}
 }
 /* }}} */
@@ -2664,6 +2963,10 @@ PHP_INI_BEGIN()
 	STD_PHP_INI_BOOLEAN("taint.enable", "0", PHP_INI_SYSTEM, OnUpdateBool, enable, zend_taint_globals, taint_globals)
 	STD_PHP_INI_ENTRY("taint.error_level", "512", PHP_INI_ALL, OnUpdateErrorLevel, error_level, zend_taint_globals, taint_globals)
 	STD_PHP_INI_ENTRY("taint.log_file", "", PHP_INI_ALL, OnUpdateString, log_file, zend_taint_globals, taint_globals)
+	STD_PHP_INI_ENTRY("taint.notify", "0", PHP_INI_ALL, OnUpdateBool, notify, zend_taint_globals, taint_globals)
+	STD_PHP_INI_ENTRY("taint.verbose", "1", PHP_INI_ALL, OnUpdateLong, verbose, zend_taint_globals, taint_globals)
+	STD_PHP_INI_ENTRY("taint.scope", "", PHP_INI_ALL, OnUpdateString, scope, zend_taint_globals, taint_globals)
+	STD_PHP_INI_ENTRY("taint.exclude", "", PHP_INI_ALL, OnUpdateString, exclude, zend_taint_globals, taint_globals)
 PHP_INI_END()
 		/* }}} */
 

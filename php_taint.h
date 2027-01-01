@@ -99,12 +99,21 @@ PHP_FUNCTION(taint_strtoupper);
 PHP_FUNCTION(taint_dirname);
 PHP_FUNCTION(taint_basename);
 PHP_FUNCTION(taint_pathinfo);
+PHP_FUNCTION(taint_addslashes);
+PHP_FUNCTION(taint_mysqli_real_escape_string);
+PHP_FUNCTION(taint_escapeshellarg);
+PHP_FUNCTION(taint_escapeshellcmd);
+PHP_FUNCTION(taint_ldap_escape);
+PHP_FUNCTION(taint_htmlspecialchars);
+PHP_FUNCTION(taint_htmlentities);
 
 typedef zif_handler php_func;
 
 ZEND_BEGIN_MODULE_GLOBALS(taint)
 	bool enable;
 	int  error_level;
+	char *log_file;       /* taint.log_file: path for the JSONL findings log ("" = off) */
+	HashTable *escaped;   /* per-request set of escaper-output byte-strings (adequacy span recovery) */
 ZEND_END_MODULE_GLOBALS(taint)
 
 #ifdef ZTS

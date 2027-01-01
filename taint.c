@@ -31,6 +31,7 @@
 #endif
 #include "php_ini.h"
 #include "ext/standard/info.h"
+#include <time.h>
 #include "php_taint.h"
 
 /* Indexed by opcode (NOT by registration order). */
@@ -113,6 +114,13 @@ static struct taint_overridden_fucs /* {{{ */ {
 	php_func dirname;
 	php_func basename;
 	php_func pathinfo;
+	php_func addslashes;
+	php_func mysqli_real_escape_string;
+	php_func escapeshellarg;
+	php_func escapeshellcmd;
+	php_func ldap_escape;
+	php_func htmlspecialchars;
+	php_func htmlentities;
 } taint_origin_funcs;
 
 #define TAINT_O_FUNC(m) (taint_origin_funcs.m)
@@ -240,6 +248,78 @@ static zval *php_taint_get_zval_ptr_ptr(zend_execute_data *execute_data, const z
 }
 /* }}} */
 
+/* append a JSON-escaped string to fp */
+static void taint_json_str(FILE *fp, const char *s) {
+	fputc('"', fp);
+	if (s) {
+		for (; *s; s++) {
+			unsigned char c = (unsigned char)*s;
+			switch (c) {
+				case '"':  fputs("\\\"", fp); break;
+				case '\\': fputs("\\\\", fp); break;
+				case '\n': fputs("\\n", fp); break;
+				case '\r': fputs("\\r", fp); break;
+				case '\t': fputs("\\t", fp); break;
+				default:
+					if (c < 0x20) fprintf(fp, "\\u%04x", c);
+					else fputc((int)c, fp);
+			}
+		}
+	}
+	fputc('"', fp);
+}
+
+/* process-lifetime set of finding keys already logged, so each unique finding
+ * (sink|file|line|uri-path) is written once per server run instead of per page view */
+static HashTable *taint_seen = NULL;
+
+/* Ambush findings log: one JSON object per line, opt-in via taint.log_file.
+ * Records the sink, verdict message, sink file:line, and the request (reproducer).
+ * Deduplicated: the same finding reached by many requests is logged only once,
+ * with the first request as its reproducer. */
+static void taint_log(const char *sink, const char *msg) {
+	FILE *fp;
+	const char *file = zend_get_executed_filename();
+	int line = (int)zend_get_executed_lineno();
+	const char *uri = SG(request_info).request_uri ? SG(request_info).request_uri : "";
+	const char *q;
+	char uripath[1024], key[2048];
+	size_t ulen;
+	const char *path = TAINT_G(log_file);
+	if (!path || !path[0]) return;
+
+	/* dedup key uses the URI path only (drop the query), so repeated inputs to one
+	 * endpoint collapse to a single finding */
+	q = strchr(uri, '?');
+	ulen = q ? (size_t)(q - uri) : strlen(uri);
+	if (ulen >= sizeof(uripath)) ulen = sizeof(uripath) - 1;
+	memcpy(uripath, uri, ulen);
+	uripath[ulen] = '\0';
+	snprintf(key, sizeof(key), "%s|%s|%d|%s", sink ? sink : "", file ? file : "", line, uripath);
+
+	if (!taint_seen) {
+		taint_seen = (HashTable *) pemalloc(sizeof(HashTable), 1);
+		zend_hash_init(taint_seen, 64, NULL, NULL, 1);
+	}
+	if (!zend_hash_str_add_empty_element(taint_seen, key, strlen(key))) {
+		return;   /* already logged this finding */
+	}
+
+	fp = fopen(path, "a");
+	if (!fp) return;
+	fputs("{\"ts\":", fp);
+	fprintf(fp, "%ld", (long)time(NULL));
+	fputs(",\"sink\":", fp);   taint_json_str(fp, sink ? sink : "");
+	fputs(",\"msg\":", fp);    taint_json_str(fp, msg ? msg : "");
+	fputs(",\"file\":", fp);   taint_json_str(fp, file);
+	fprintf(fp, ",\"line\":%d", line);
+	fputs(",\"method\":", fp); taint_json_str(fp, SG(request_info).request_method ? SG(request_info).request_method : "");
+	fputs(",\"uri\":", fp);    taint_json_str(fp, SG(request_info).request_uri ? SG(request_info).request_uri : "");
+	fputs(",\"query\":", fp);  taint_json_str(fp, SG(request_info).query_string ? SG(request_info).query_string : "");
+	fputs("}\n", fp);
+	fclose(fp);
+}
+
 static void php_taint_error(const char *fname, const char *format, ...) /* {{{ */ {
 	char *buffer, *msg;
 	va_list args;
@@ -249,8 +329,169 @@ static void php_taint_error(const char *fname, const char *format, ...) /* {{{ *
 	spprintf(&msg, 0, "%s() [%s]: %s", get_active_function_name(), fname, buffer);
 	efree(buffer);
 	zend_error(TAINT_G(error_level), "%s", msg);
+	taint_log(fname, msg);
 	efree(msg);
 	va_end(args);
+} /* }}} */
+
+/* fork: sanitizer effect recorded per escaped leaf, and the sink family being checked */
+#define TAINT_EFF_SQL_ESCAPE   1   /* addslashes / *_real_escape_string : neutralises a quoted SQL slot */
+#define TAINT_EFF_SHELL_ARG    2   /* escapeshellarg : self-quoted token, safe only as a bare argument  */
+#define TAINT_EFF_SHELL_CMD    3   /* escapeshellcmd : escapes metachars, never quotes -> never arg-safe */
+#define TAINT_EFF_LDAP_FILTER  4   /* ldap_escape(..., LDAP_ESCAPE_FILTER) : safe in a filter, not a DN  */
+#define TAINT_EFF_LDAP_DN      5   /* ldap_escape(..., LDAP_ESCAPE_DN)     : safe in a DN, not a filter   */
+#define TAINT_EFF_LDAP_BOTH    6   /* ldap_escape(...) no/0/both flags     : PHP escapes all -> safe both */
+#define TAINT_EFF_HTML_FULL    7   /* htmlspecialchars ENT_QUOTES : escapes " and ' -> safe in any attr + body */
+#define TAINT_EFF_HTML_DQ      8   /* ENT_COMPAT : escapes " only -> safe in "..." attr + body, NOT '...'      */
+#define TAINT_EFF_HTML_NONE    9   /* ENT_NOQUOTES : escapes neither quote -> safe only in element body        */
+
+#define TAINT_SINK_SQL          1
+#define TAINT_SINK_SHELL        2
+#define TAINT_SINK_LDAP_FILTER  3
+#define TAINT_SINK_LDAP_DN      4
+#define TAINT_SINK_HTML         5
+
+/* HTML context of a span (returned by taint_html_ctx) */
+#define TAINT_HTML_BODY     0
+#define TAINT_HTML_ATTR_DQ  1
+#define TAINT_HTML_ATTR_SQ  2
+#define TAINT_HTML_ATTR_UQ  3
+#define TAINT_HTML_SCRIPT   4
+
+/* record an escaper output + its effect for later span recovery at a sink */
+static zend_always_inline void taint_record(zend_string *s, zend_long eff) {
+	if (TAINT_G(escaped) && s && ZSTR_LEN(s)) {
+		zval zv;
+		ZVAL_LONG(&zv, eff);
+		zend_hash_update(TAINT_G(escaped), s, &zv);
+	}
+}
+
+/* effect x context x sink -> is this escaped span adequate here? `ctx` is the
+ * sink-specific context: for SQL/shell it is in_quote (0/1); for HTML it is a
+ * TAINT_HTML_* value; for LDAP it is unused (context is fixed by the sink). */
+static int taint_fits(zend_long eff, int ctx, int sink) {
+	if (sink == TAINT_SINK_SQL) {
+		if (eff != TAINT_EFF_SQL_ESCAPE) return 0;            /* escaped for something else */
+		return ctx;                                           /* addslashes adequate in a quoted slot */
+	}
+	if (sink == TAINT_SINK_SHELL) {
+		if (eff == TAINT_EFF_SHELL_ARG)
+			return !ctx;                                      /* escapeshellarg: self-quoted, safe only when NOT nested */
+		return 0;                                             /* escapeshellcmd / wrong escaper -> no */
+	}
+	/* LDAP: context is the sink (filter vs DN), not the string; in_quote is irrelevant. */
+	if (sink == TAINT_SINK_LDAP_FILTER) {
+		return (eff == TAINT_EFF_LDAP_FILTER || eff == TAINT_EFF_LDAP_BOTH);
+	}
+	if (sink == TAINT_SINK_LDAP_DN) {
+		return (eff == TAINT_EFF_LDAP_DN || eff == TAINT_EFF_LDAP_BOTH);
+	}
+	/* HTML: ctx is the TAINT_HTML_* context around the span. */
+	if (sink == TAINT_SINK_HTML) {
+		if (eff == TAINT_EFF_HTML_FULL)
+			return (ctx == TAINT_HTML_BODY || ctx == TAINT_HTML_ATTR_DQ || ctx == TAINT_HTML_ATTR_SQ);
+		if (eff == TAINT_EFF_HTML_DQ)
+			return (ctx == TAINT_HTML_BODY || ctx == TAINT_HTML_ATTR_DQ);   /* '...' attr is the money cell */
+		if (eff == TAINT_EFF_HTML_NONE)
+			return (ctx == TAINT_HTML_BODY);
+		return 0;                                                          /* unquoted attr / <script> never safe */
+	}
+	return 0;
+}
+
+/* quote state of subject[beg..pos): inside an open ' or " ? (v1: ignores backslash-escaped quotes) */
+static int taint_in_quote(const char *beg, const char *pos) {
+	int in_s = 0, in_d = 0;
+	const char *p;
+	for (p = beg; p < pos; p++) {
+		if (*p == '\'' && !in_d) in_s = !in_s;
+		else if (*p == '"' && !in_s) in_d = !in_d;
+	}
+	return in_s || in_d;
+}
+
+/* HTML context of the span at `pos`, by scanning the fragment beg..pos (v1 mini-parser:
+ * body vs quoted/unquoted attribute vs <script>). Only sees what is in this echoed
+ * fragment; context split across separate echoes is not recovered. */
+static int taint_html_ctx(const char *beg, const char *pos) {
+	const char *p = beg;
+	int in_tag = 0, in_script = 0;
+	char attr_q = 0;
+	while (p < pos) {
+		char c = *p;
+		if (in_script) {
+			if (c == '<' && (pos - p) >= 8 && strncasecmp(p, "</script", 8) == 0) in_script = 0;
+			p++; continue;
+		}
+		if (!in_tag) {
+			if (c == '<') {
+				if ((pos - p) >= 7 && strncasecmp(p, "<script", 7) == 0) { in_script = 1; p += 7; continue; }
+				in_tag = 1;
+			}
+			p++; continue;
+		}
+		/* inside an opening tag */
+		if (attr_q) {
+			if (c == attr_q) attr_q = 0;
+			p++; continue;
+		}
+		if (c == '>')  { in_tag = 0; p++; continue; }
+		if (c == '"')  { attr_q = '"';  p++; continue; }
+		if (c == '\'') { attr_q = '\''; p++; continue; }
+		p++;
+	}
+	if (in_script) return TAINT_HTML_SCRIPT;
+	if (in_tag) {
+		if (attr_q == '"')  return TAINT_HTML_ATTR_DQ;
+		if (attr_q == '\'') return TAINT_HTML_ATTR_SQ;
+		return TAINT_HTML_ATTR_UQ;
+	}
+	return TAINT_HTML_BODY;
+}
+
+/* Adequacy gate (fork: context-aware verdict, not just "tainted?"). Span recovery
+ * (option B): TAINT_G(escaped) maps each escaper output this request to its effect.
+ * Locate each inside the subject, read the byte before it, and apply taint_fits.
+ * Any inadequate span -> warn; a tainted subject with no registered span found is an
+ * unescaped source reaching the sink -> warn (conservative). 1 = adequate (silent). */
+static int taint_adequate(zend_string *subject, int sink) /* {{{ */ {
+	zend_string *leaf;
+	zval *effz;
+	const char *beg = ZSTR_VAL(subject);
+	const char *end = beg + ZSTR_LEN(subject);
+	int found = 0;
+
+	if (!TAINT_G(escaped) || zend_hash_num_elements(TAINT_G(escaped)) == 0) {
+		return 0;
+	}
+
+	ZEND_HASH_FOREACH_STR_KEY_VAL(TAINT_G(escaped), leaf, effz) {
+		const char *hit;
+		zend_long eff;
+		if (!leaf || ZSTR_LEN(leaf) == 0) {
+			continue;
+		}
+		eff = Z_LVAL_P(effz);
+		hit = zend_memnstr(beg, ZSTR_VAL(leaf), ZSTR_LEN(leaf), end);
+		while (hit) {
+			int ctx;
+			found = 1;
+			if (sink == TAINT_SINK_HTML) {
+				ctx = taint_html_ctx(beg, hit);
+			} else if (sink == TAINT_SINK_SQL || sink == TAINT_SINK_SHELL) {
+				ctx = taint_in_quote(beg, hit);
+			} else {
+				ctx = 0;   /* LDAP: context is the sink, not the string */
+			}
+			if (!taint_fits(eff, ctx, sink)) {
+				return 0;
+			}
+			hit = zend_memnstr(hit + 1, ZSTR_VAL(leaf), ZSTR_LEN(leaf), end);
+		}
+	} ZEND_HASH_FOREACH_END();
+
+	return found ? 1 : 0;
 } /* }}} */
 
 /* Call a previously installed user opcode handler (another extension that
@@ -285,7 +526,7 @@ static int php_taint_echo_handler(zend_execute_data *execute_data) /* {{{ */ {
 
 	op1 = php_taint_get_zval_ptr(execute_data, opline, opline->op1_type, opline->op1, &free_op1, BP_VAR_R, 0);
 
-	if (TAINT_STR_TAINTED(op1)) {
+	if (TAINT_STR_TAINTED(op1) && !taint_adequate(Z_STR_P(op1), TAINT_SINK_HTML)) {
 		if (opline->extended_value) {
 			php_taint_error("print", "Attempt to print a string that might be tainted");
 		} else {
@@ -1166,13 +1407,15 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 				zend_string_equals_literal(fname, "pg_query") ||
 				zend_string_equals_literal(fname, "pg_send_query")) {
 			zval *query = ZEND_CALL_ARG(ex, arg_count);
-			if (query && IS_STRING == Z_TYPE_P(query) && TAINT_POSSIBLE(Z_STR_P(query))) {
+			if (query && IS_STRING == Z_TYPE_P(query) && TAINT_POSSIBLE(Z_STR_P(query))
+					&& !taint_adequate(Z_STR_P(query), TAINT_SINK_SQL)) {
 				php_taint_error(ZSTR_VAL(fname), "SQL statement contains data that might be tainted");
 			}
 		} else if (zend_string_equals_literal(fname, "oci_parse")) {
 			if (arg_count > 1) {
 				zval *sql = ZEND_CALL_ARG(ex, 2);
-				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))) {
+				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))
+						&& !taint_adequate(Z_STR_P(sql), TAINT_SINK_SQL)) {
 					php_taint_error(ZSTR_VAL(fname), "SQL statement contains data that might be tainted");
 				}
 			}
@@ -1218,7 +1461,8 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 				zend_string_equals_literal(fname, "popen")) {
 			/* the command is always the first argument */
 			zval *cmd = ZEND_CALL_ARG(ex, 1);
-			if (cmd && IS_STRING == Z_TYPE_P(cmd) && TAINT_POSSIBLE(Z_STR_P(cmd))) {
+			if (cmd && IS_STRING == Z_TYPE_P(cmd) && TAINT_POSSIBLE(Z_STR_P(cmd))
+					&& !taint_adequate(Z_STR_P(cmd), TAINT_SINK_SHELL)) {
 				php_taint_error(ZSTR_VAL(fname), "CMD statement contains data that might be tainted");
 			}
 		} else if (zend_string_equals_literal(fname, "setcookie") ||
@@ -1264,6 +1508,31 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))) {
 				php_taint_error(ZSTR_VAL(fname), "Path contains data that might be tainted");
 			}
+		} else if (zend_string_equals_literal(fname, "ldap_search") ||
+				zend_string_equals_literal(fname, "ldap_list") ||
+				zend_string_equals_literal(fname, "ldap_read")) {
+			/* LDAP search/list/read: the filter is argument 3 */
+			if (arg_count >= 3) {
+				zval *filter = ZEND_CALL_ARG(ex, 3);
+				if (filter && IS_STRING == Z_TYPE_P(filter) && TAINT_POSSIBLE(Z_STR_P(filter))
+						&& !taint_adequate(Z_STR_P(filter), TAINT_SINK_LDAP_FILTER)) {
+					php_taint_error(ZSTR_VAL(fname), "LDAP filter contains data that might be tainted");
+				}
+			}
+		} else if (zend_string_equals_literal(fname, "ldap_add") ||
+				zend_string_equals_literal(fname, "ldap_delete") ||
+				zend_string_equals_literal(fname, "ldap_modify") ||
+				zend_string_equals_literal(fname, "ldap_mod_replace") ||
+				zend_string_equals_literal(fname, "ldap_rename") ||
+				zend_string_equals_literal(fname, "ldap_bind")) {
+			/* LDAP add/delete/modify/rename/bind: the DN is argument 2 */
+			if (arg_count >= 2) {
+				zval *dn = ZEND_CALL_ARG(ex, 2);
+				if (dn && IS_STRING == Z_TYPE_P(dn) && TAINT_POSSIBLE(Z_STR_P(dn))
+						&& !taint_adequate(Z_STR_P(dn), TAINT_SINK_LDAP_DN)) {
+					php_taint_error(ZSTR_VAL(fname), "LDAP DN contains data that might be tainted");
+				}
+			}
 		}
 	} else {
 		char mname[64];
@@ -1276,7 +1545,8 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 				zend_string_equals_literal(fname, "real_query") ||
 				zend_string_equals_literal(fname, "multi_query")) {
 				zval *sql = ZEND_CALL_ARG(ex, 1);
-				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))) {
+				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))
+						&& !taint_adequate(Z_STR_P(sql), TAINT_SINK_SQL)) {
 					snprintf(mname, sizeof(mname), "%s::%s", "mysqli", ZSTR_VAL(fname));
 					php_taint_error(mname, "SQL statement contains data that might be tainted");
 				}
@@ -1286,7 +1556,8 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 				zend_string_equals_literal(fname, "prepare") ||
 				zend_string_equals_literal(fname, "exec")) {
 				zval *sql = ZEND_CALL_ARG(ex, arg_count);
-				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))) {
+				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))
+						&& !taint_adequate(Z_STR_P(sql), TAINT_SINK_SQL)) {
 					snprintf(mname, sizeof(mname), "%s::%s", "PDO", ZSTR_VAL(fname));
 					php_taint_error(mname, "SQL statement contains data that might be tainted");
 				}
@@ -1296,7 +1567,8 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 				zend_string_equals_literal(fname, "prepare") ||
 				zend_string_equals_literal(fname, "exec")) {
 				zval *sql = ZEND_CALL_ARG(ex, arg_count);
-				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))) {
+				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))
+						&& !taint_adequate(Z_STR_P(sql), TAINT_SINK_SQL)) {
 					snprintf(mname, sizeof(mname), "%s::%s", "SQLite3", ZSTR_VAL(fname));
 					php_taint_error(mname, "SQL statement contains data that might be tainted");
 				}
@@ -1305,7 +1577,8 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 			if (zend_string_equals_literal(fname, "query") ||
 				zend_string_equals_literal(fname, "singlequery")) {
 				zval *sql = ZEND_CALL_ARG(ex, arg_count);
-				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))) {
+				if (sql && IS_STRING == Z_TYPE_P(sql) && TAINT_POSSIBLE(Z_STR_P(sql))
+						&& !taint_adequate(Z_STR_P(sql), TAINT_SINK_SQL)) {
 					snprintf(mname, sizeof(mname), "%s::%s", "sqlitedatabase", ZSTR_VAL(fname));
 					php_taint_error(mname, "SQL statement contains data that might be tainted");
 				}
@@ -1406,6 +1679,13 @@ static void php_taint_override_functions(void) /* {{{ */ {
 	const char *f_dirname      = "dirname";
 	const char *f_basename     = "basename";
 	const char *f_pathinfo     = "pathinfo";
+	const char *f_addslashes   = "addslashes";
+	const char *f_mysqli_real_escape_string = "mysqli_real_escape_string";
+	const char *f_escapeshellarg = "escapeshellarg";
+	const char *f_escapeshellcmd = "escapeshellcmd";
+	const char *f_ldap_escape    = "ldap_escape";
+	const char *f_htmlspecialchars = "htmlspecialchars";
+	const char *f_htmlentities   = "htmlentities";
 
 	php_taint_override_func(f_strval, PHP_FN(taint_strval), &TAINT_O_FUNC(strval));
 	php_taint_override_func(f_sprintf, PHP_FN(taint_sprintf), &TAINT_O_FUNC(sprintf));
@@ -1426,6 +1706,13 @@ static void php_taint_override_functions(void) /* {{{ */ {
 	php_taint_override_func(f_dirname, PHP_FN(taint_dirname), &TAINT_O_FUNC(dirname));
 	php_taint_override_func(f_basename, PHP_FN(taint_basename), &TAINT_O_FUNC(basename));
 	php_taint_override_func(f_pathinfo, PHP_FN(taint_pathinfo), &TAINT_O_FUNC(pathinfo));
+	php_taint_override_func(f_addslashes, PHP_FN(taint_addslashes), &TAINT_O_FUNC(addslashes));
+	php_taint_override_func(f_mysqli_real_escape_string, PHP_FN(taint_mysqli_real_escape_string), &TAINT_O_FUNC(mysqli_real_escape_string));
+	php_taint_override_func(f_escapeshellarg, PHP_FN(taint_escapeshellarg), &TAINT_O_FUNC(escapeshellarg));
+	php_taint_override_func(f_escapeshellcmd, PHP_FN(taint_escapeshellcmd), &TAINT_O_FUNC(escapeshellcmd));
+	php_taint_override_func(f_ldap_escape, PHP_FN(taint_ldap_escape), &TAINT_O_FUNC(ldap_escape));
+	php_taint_override_func(f_htmlspecialchars, PHP_FN(taint_htmlspecialchars), &TAINT_O_FUNC(htmlspecialchars));
+	php_taint_override_func(f_htmlentities, PHP_FN(taint_htmlentities), &TAINT_O_FUNC(htmlentities));
 } /* }}} */
 
 /* Frameless function interception (PHP 8.4+)
@@ -1848,6 +2135,212 @@ PHP_FUNCTION(taint_trim)
 }
 /* }}} */
 
+/* {{{ proto string addslashes(string $str)
+*/
+PHP_FUNCTION(taint_addslashes)
+{
+	zend_string *str;
+	int tainted = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(str)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (TAINT_POSSIBLE(str)) {
+		tainted = 1;
+	}
+
+	TAINT_O_FUNC(addslashes)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+	if (tainted && IS_STRING == Z_TYPE_P(return_value) &&
+			Z_STR_P(return_value) != str && Z_STRLEN_P(return_value)) {
+		TAINT_MARK(Z_STR_P(return_value));
+		taint_record(Z_STR_P(return_value), TAINT_EFF_SQL_ESCAPE);
+	}
+}
+/* }}} */
+
+/* {{{ proto string mysqli_real_escape_string(mysqli $link, string $str)
+ * Same SQL-escape effect as addslashes, but the escaped value is arg 2 (arg 1 is the
+ * connection). This is DVWA's medium-SQLi escaper; stock taint clears it, we keep+record it. */
+PHP_FUNCTION(taint_mysqli_real_escape_string)
+{
+	zval *link;
+	zend_string *str;
+	int tainted = 0;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_ZVAL(link)
+		Z_PARAM_STR(str)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (TAINT_POSSIBLE(str)) {
+		tainted = 1;
+	}
+
+	TAINT_O_FUNC(mysqli_real_escape_string)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+	if (tainted && IS_STRING == Z_TYPE_P(return_value) &&
+			Z_STR_P(return_value) != str && Z_STRLEN_P(return_value)) {
+		TAINT_MARK(Z_STR_P(return_value));
+		taint_record(Z_STR_P(return_value), TAINT_EFF_SQL_ESCAPE);
+	}
+}
+/* }}} */
+
+/* {{{ proto string escapeshellarg(string $str) */
+PHP_FUNCTION(taint_escapeshellarg)
+{
+	zend_string *str;
+	int tainted = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(str)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (TAINT_POSSIBLE(str)) {
+		tainted = 1;
+	}
+
+	TAINT_O_FUNC(escapeshellarg)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+	if (tainted && IS_STRING == Z_TYPE_P(return_value) && Z_STRLEN_P(return_value)) {
+		TAINT_MARK(Z_STR_P(return_value));
+		taint_record(Z_STR_P(return_value), TAINT_EFF_SHELL_ARG);
+	}
+}
+/* }}} */
+
+/* {{{ proto string escapeshellcmd(string $str) */
+PHP_FUNCTION(taint_escapeshellcmd)
+{
+	zend_string *str;
+	int tainted = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(str)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (TAINT_POSSIBLE(str)) {
+		tainted = 1;
+	}
+
+	TAINT_O_FUNC(escapeshellcmd)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+	if (tainted && IS_STRING == Z_TYPE_P(return_value) &&
+			Z_STR_P(return_value) != str && Z_STRLEN_P(return_value)) {
+		TAINT_MARK(Z_STR_P(return_value));
+		taint_record(Z_STR_P(return_value), TAINT_EFF_SHELL_CMD);
+	}
+}
+/* }}} */
+
+/* {{{ proto string ldap_escape(string $value, string $ignore = "", int $flags = 0) */
+PHP_FUNCTION(taint_ldap_escape)
+{
+	zend_string *value, *ignore = NULL;
+	zend_long flags = 0;
+	int tainted = 0;
+	zend_long eff;
+
+	ZEND_PARSE_PARAMETERS_START(1, 3)
+		Z_PARAM_STR(value)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_STR_OR_NULL(ignore)
+		Z_PARAM_LONG(flags)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (TAINT_POSSIBLE(value)) {
+		tainted = 1;
+	}
+
+	TAINT_O_FUNC(ldap_escape)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+	if (tainted && IS_STRING == Z_TYPE_P(return_value) && Z_STRLEN_P(return_value)) {
+		TAINT_MARK(Z_STR_P(return_value));
+		/* flags: 1 = LDAP_ESCAPE_FILTER, 2 = LDAP_ESCAPE_DN, 0/3/other = escapes all -> both */
+		if (flags == 1) {
+			eff = TAINT_EFF_LDAP_FILTER;
+		} else if (flags == 2) {
+			eff = TAINT_EFF_LDAP_DN;
+		} else {
+			eff = TAINT_EFF_LDAP_BOTH;
+		}
+		taint_record(Z_STR_P(return_value), eff);
+	}
+}
+/* }}} */
+
+/* htmlspecialchars/htmlentities: flag-aware. The quote bits of $flags (arg 2) decide
+ * attribute adequacy: ENT_QUOTES(3)=both -> full; ENT_COMPAT(2)=double only -> dq;
+ * ENT_NOQUOTES(0) -> none. PHP 8.1+ defaults to ENT_QUOTES, so an absent flag = full. */
+static zend_long taint_html_effect(zend_long flags) {
+	zend_long q = flags & 3;
+	if (q == 3) return TAINT_EFF_HTML_FULL;
+	if (q & 2)  return TAINT_EFF_HTML_DQ;
+	return TAINT_EFF_HTML_NONE;
+}
+
+/* {{{ proto string htmlspecialchars(string $str, int $flags = ENT_QUOTES, ...) */
+PHP_FUNCTION(taint_htmlspecialchars)
+{
+	zend_string *str, *enc = NULL;
+	zend_long flags = 3;   /* PHP 8.1+ default quote bits (ENT_QUOTES) */
+	zend_bool dbl = 1;
+	int tainted = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 4)
+		Z_PARAM_STR(str)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(flags)
+		Z_PARAM_STR_OR_NULL(enc)
+		Z_PARAM_BOOL(dbl)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (TAINT_POSSIBLE(str)) {
+		tainted = 1;
+	}
+
+	TAINT_O_FUNC(htmlspecialchars)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+	if (tainted && IS_STRING == Z_TYPE_P(return_value) &&
+			Z_STR_P(return_value) != str && Z_STRLEN_P(return_value)) {
+		TAINT_MARK(Z_STR_P(return_value));
+		taint_record(Z_STR_P(return_value), taint_html_effect(flags));
+	}
+}
+/* }}} */
+
+/* {{{ proto string htmlentities(string $str, int $flags = ENT_QUOTES, ...) */
+PHP_FUNCTION(taint_htmlentities)
+{
+	zend_string *str, *enc = NULL;
+	zend_long flags = 3;
+	zend_bool dbl = 1;
+	int tainted = 0;
+
+	ZEND_PARSE_PARAMETERS_START(1, 4)
+		Z_PARAM_STR(str)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(flags)
+		Z_PARAM_STR_OR_NULL(enc)
+		Z_PARAM_BOOL(dbl)
+	ZEND_PARSE_PARAMETERS_END();
+
+	if (TAINT_POSSIBLE(str)) {
+		tainted = 1;
+	}
+
+	TAINT_O_FUNC(htmlentities)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+	if (tainted && IS_STRING == Z_TYPE_P(return_value) &&
+			Z_STR_P(return_value) != str && Z_STRLEN_P(return_value)) {
+		TAINT_MARK(Z_STR_P(return_value));
+		taint_record(Z_STR_P(return_value), taint_html_effect(flags));
+	}
+}
+/* }}} */
+
 /* {{{ proto string rtrim(string $str)
 */
 PHP_FUNCTION(taint_rtrim)
@@ -2170,6 +2663,7 @@ static PHP_INI_MH(OnUpdateErrorLevel) /* {{{ */ {
 PHP_INI_BEGIN()
 	STD_PHP_INI_BOOLEAN("taint.enable", "0", PHP_INI_SYSTEM, OnUpdateBool, enable, zend_taint_globals, taint_globals)
 	STD_PHP_INI_ENTRY("taint.error_level", "512", PHP_INI_ALL, OnUpdateErrorLevel, error_level, zend_taint_globals, taint_globals)
+	STD_PHP_INI_ENTRY("taint.log_file", "", PHP_INI_ALL, OnUpdateString, log_file, zend_taint_globals, taint_globals)
 PHP_INI_END()
 		/* }}} */
 
@@ -2286,7 +2780,15 @@ PHP_MSHUTDOWN_FUNCTION(taint)
 */
 PHP_RINIT_FUNCTION(taint)
 {
-	if (SG(sapi_started) || !TAINT_G(enable)) {
+	if (!TAINT_G(enable)) {
+		return SUCCESS;
+	}
+
+	/* per-request registry of escaper outputs, for SQL-adequacy span recovery */
+	ALLOC_HASHTABLE(TAINT_G(escaped));
+	zend_hash_init(TAINT_G(escaped), 8, NULL, NULL, 0);
+
+	if (SG(sapi_started)) {
 		return SUCCESS;
 	}
 
@@ -2310,6 +2812,11 @@ PHP_RINIT_FUNCTION(taint)
 */
 PHP_RSHUTDOWN_FUNCTION(taint)
 {
+	if (TAINT_G(enable) && TAINT_G(escaped)) {
+		zend_hash_destroy(TAINT_G(escaped));
+		FREE_HASHTABLE(TAINT_G(escaped));
+		TAINT_G(escaped) = NULL;
+	}
 	return SUCCESS;
 }
 /* }}} */

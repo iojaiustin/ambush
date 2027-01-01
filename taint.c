@@ -1521,8 +1521,10 @@ static void php_taint_fcall_check(zend_execute_data *ex, const zend_op *opline, 
 			}
 		} else if (zend_string_equals_literal(fname, "exit") ||
 				zend_string_equals_literal(fname, "die")) {
-			/* since PHP 8.5 exit/die are regular internal functions */
-			zval *p = ZEND_CALL_ARG(ex, 1);
+			/* since PHP 8.5 exit/die are regular internal functions; exit() with no
+			 * argument outputs nothing, so only inspect arg 1 when it is actually
+			 * present (reading it with arg_count == 0 is an out-of-bounds slot) */
+			zval *p = arg_count >= 1 ? ZEND_CALL_ARG(ex, 1) : NULL;
 			if (p && IS_STRING == Z_TYPE_P(p) && TAINT_POSSIBLE(Z_STR_P(p))) {
 				php_taint_error(ZSTR_VAL(fname), "Attempt to output a string that might be tainted");
 			}

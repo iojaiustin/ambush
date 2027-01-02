@@ -11,6 +11,43 @@ reviews both miss.
 
 Built as a fork of [laruence/taint](https://github.com/laruence/taint).
 
+## Research in construction
+
+Ambush is becoming multi-language. The PHP engine documented below is the mature one. A
+Node/JS engine already exists too, using boundary interception plus span recovery, loaded
+with `node --require`. The long-term goal is bigger than any single language.
+
+**North star: inter-language taint.** Real applications mix runtimes. A request can
+enter a PHP service, cross into a Node service, and be stored or rendered by a Java one.
+Ambush aims to track taint across those boundaries and judge adequacy end to end, no
+matter which language introduced the data or which one sanitized it.
+
+Three pieces make that possible:
+
+- **Shadow taint as the substrate.** The PHP engine carries one bit on the zend_string
+  plus a per-request effect registry. That is enough for PHP but does not port. The
+  general substrate is a "shadow": per-range taint and effect labels attached to a
+  string, so a value can be partly tainted, escaped in stages, and still carry its full
+  history. This replaces the byte-matching the JS engine uses today, which catches
+  missing sanitization but not wrong-for-context sanitization.
+
+- **A shared C adequacy core.** The verdict logic (the effect, context and sink
+  vocabulary and the fits decision) lives in one language-agnostic C core. Per-language
+  engines are thin clients: they carry and propagate shadow taint natively and call the
+  core at sinks. Change how a verdict is made in one place, and every language follows.
+
+- **A marshalling API.** When tainted bytes cross a runtime boundary, the shadow is
+  serialized alongside them and rehydrated on the other side, so the effect history
+  survives the hop. Taint is introduced fresh at the public edge, and a marshalled
+  shadow is trusted only between your own services, never from an untrusted client.
+
+For JS this points at a V8 fork: the only place to anchor the shadow so it survives
+concatenation, slicing and string interning, and to intercept propagation through the
+engine's own string operations. It is being prototyped against a standalone build first,
+one operation at a time, before it touches Node.
+
+None of this is shipped. The PHP engine is the reference. The rest is active research.
+
 ## The idea
 
 Stock taint tracking is binary: a value is tainted or not, any escaper clears the mark,
